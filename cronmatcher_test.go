@@ -16,6 +16,8 @@ package cronmatcher
 
 import (
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -209,5 +211,93 @@ func TestCronMatcher_MatchAcrossBerlinDSTRegression(t *testing.T) {
 	}
 	if !cm.Match(r) {
 		t.Fatal("expected matcher to remain active until Saturday, 4 April 2026, 02:00 CEST")
+	}
+}
+
+func TestCronMatcher_Validate(t *testing.T) {
+	for _, tc := range []struct {
+		name, enable, disable, wantError string
+	}{
+		{"valid modifiers and steps", "0 0 * * MON#2", "0/15 * * * *", ""},
+		{"repeated occurrence modifier", "0 0 * * 1#2#3", "0 1 * * *", "enable_at"},
+		{"repeated last weekday modifier", "0 0 * * *", "0 0 * * 1LL", "disable_at"},
+		{"invalid nearest weekday", "0 0 32W * *", "0 1 * * *", "enable_at"},
+		{"invalid minute after valid range", "0 0 * * *", "0-59,60 * * * *", "disable_at"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := CronMatcher{
+				EnableAt:  []string{"0 8 * * *", tc.enable},
+				DisableAt: []string{"0 9 * * *", tc.disable},
+			}
+			err := cm.Validate()
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatalf("Validate() failed: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) || !strings.Contains(err.Error(), "index 1") {
+				t.Fatalf("Validate() = %v, want error for %s at index 1", err, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestCronMatcher_MatchAcrossMidnightDST(t *testing.T) {
+	for _, tc := range []struct {
+		zone, enable, disable, inside, end string
+	}{
+		// The forward search crosses the skipped midnight on September 11.
+		{"America/Santiago", "0 14 10 * *", "0 2 12 * *", "2022-09-11 12:00", "2022-09-12 02:00"},
+		// The backward search must find noon on October 1 despite the missing midnight.
+		{"America/Asuncion", "0 12 1 * *", "0 1 2 * *", "2023-10-02 00:30", "2023-10-02 01:00"},
+	} {
+		t.Run(tc.zone, func(t *testing.T) {
+			loc, err := time.LoadLocation(tc.zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkCronWindow(t, loc, tc.enable, tc.disable, windowCheck{tc.inside, true}, windowCheck{tc.end, false})
+		})
+	}
+}
+
+func TestCronMatcher_MatchAcrossLeapYear(t *testing.T) {
+	// Only leap years have a window from February 29 to March 1.
+	checkCronWindow(t, time.UTC, "0 0 29 2 *", "0 0 1 3 *",
+		windowCheck{"2027-03-01 12:00", false},
+		windowCheck{"2028-02-29 00:00", true},
+		windowCheck{"2028-02-29 12:00", true},
+		windowCheck{"2028-03-01 00:00", false},
+	)
+}
+
+type windowCheck struct {
+	at   string
+	want bool
+}
+
+func checkCronWindow(t *testing.T, loc *time.Location, enable, disable string, checks ...windowCheck) {
+	t.Helper()
+	cm := CronMatcher{
+		EnableAt:  []string{enable},
+		DisableAt: []string{disable},
+		logger:    zap.NewNop(),
+	}
+	if err := cm.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	previousNowFunc := nowFunc
+	t.Cleanup(func() { nowFunc = previousNowFunc })
+	for _, check := range checks {
+		now, err := time.ParseInLocation("2006-01-02 15:04", check.at, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nowFunc = func() time.Time { return now }
+		if got := cm.Match(r); got != check.want {
+			t.Errorf("Match() at %v = %t, want %t", now, got, check.want)
+		}
 	}
 }
